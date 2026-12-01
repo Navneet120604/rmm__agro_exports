@@ -169,6 +169,34 @@
       "when": 1795777412020,
       "tag": "0023_place_of_pre_receipt",
       "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1795846572786,
+      "tag": "0024_pre_carriage_rail",
+      "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "7",
+      "when": 1795871009144,
+      "tag": "0025_fob_tick",
+      "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "7",
+      "when": 1796041776485,
+      "tag": "0026_lut_on_invoice",
+      "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "7",
+      "when": 1796042557089,
+      "tag": "0027_self_sealing",
+      "breakpoints": true
     }
   ]
 }
