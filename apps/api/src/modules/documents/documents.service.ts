@@ -7,6 +7,7 @@
  * and every change is written to the audit log in the same transaction.
  */
 import {
+  add,
   amountInWords,
   buildEntitySchema,
   businessDate,
@@ -43,6 +44,7 @@ import { audit } from '../../core/audit.js';
 import { can, requireCompany, requirePerm, type RequestContext } from '../../core/context.js';
 import { badRequest, conflict, forbidden, notFound } from '../../core/errors.js';
 import { shipments } from '../../db/schema/shipments.js';
+import { shipmentLines } from '../../db/schema/intake.js';
 import { allocateNumber, noteTypedNumber } from '../numbering.js';
 
 type Row = Record<string, unknown>;
@@ -310,13 +312,31 @@ function checkContainers(p: ReturnType<typeof parsePayload>) {
     const n = String(c.containerNumber);
     if (seen.has(n)) throw badRequest(`Container ${n} is listed twice`, 'Remove the duplicate row from the container list.');
     seen.add(n);
-    // kg on the invoice's packing list, MT on the self sealing certificate; blanks are not compared
-    const gross = (c.grossWeightKg ?? c.grossWeightMt) as string | null | undefined;
-    const net = (c.netWeightKg ?? c.netWeightMt) as string | null | undefined;
-    if (gross != null && gross !== '' && net != null && net !== '' && cmp(gross, net) < 0) {
-      throw badRequest(`Container ${n}: gross weight is less than net weight`, 'Gross weight includes the bags, so it must be at least the net weight.');
+  }
+}
+
+/**
+ * Container weights that look wrong do not stop the save; they come back as warnings for the user:
+ * gross below net, and a container net total (MT) that differs from the invoice's net weight.
+ */
+function containerWarnings(containers: Row[], invoiceNetMt: unknown): string[] {
+  const out: string[] = [];
+  const has = (v: unknown) => v !== null && v !== undefined && v !== '';
+  for (const c of containers) {
+    if (has(c.grossWeightMt) && has(c.netWeightMt) && cmp(String(c.grossWeightMt), String(c.netWeightMt)) < 0) {
+      out.push(`Container ${c.containerNumber}: gross weight is less than net weight`);
     }
   }
+  const nets = containers.filter((c) => has(c.netWeightMt)).map((c) => String(c.netWeightMt));
+  if (nets.length && has(invoiceNetMt)) {
+    const total = add(nets, 3);
+    const inv = round(String(invoiceNetMt), 3);
+    if (cmp(total, inv) !== 0) {
+      const diff = sub(total, inv, 3);
+      out.push(`Containers net weight is ${total} MT but the invoice net weight is ${inv} MT (${diff.startsWith('-') ? `${diff.slice(1)} MT less` : `${diff} MT more`}). Saved anyway — check the container weights.`);
+    }
+  }
+  return out;
 }
 
 /** Master ids this saved document already references, per field (header and lines separately). */
@@ -369,7 +389,15 @@ async function prepare(tx: Tx, def: DocDef, body: unknown, selfId?: string) {
     if (!hit) throw badRequest(`${f.label}: not found`, { hint: 'Pick it again from the list.', fields: { [f.name]: 'Not found' } });
   }
   // Header-only letter documents (OBL, certificates): no totals, no quantity balance, no amount-in-words.
-  if (def.letter) return { p, totals: {} as Record<string, string>, words: null as string | null };
+  if (def.letter) {
+    let warnings: string[] = [];
+    if (def.key === 'selfSealings' && isUuid(p.header.commercialInvoiceId) && p.containers.length) {
+      const ci = docTables.commercialInvoices.header;
+      const [inv] = (await tx.select({ net: ci.totalQuantityMt }).from(ci).where(eq(ci.id, p.header.commercialInvoiceId))) as Row[];
+      warnings = containerWarnings(p.containers, inv?.net);
+    }
+    return { p, totals: {} as Record<string, string>, words: null as string | null, warnings };
+  }
   if (def.key === 'commercialInvoices') checkDeliveryCharges(p.header);
   const totals = computeTotals(def, p.header, p.lines);
   if (def.key === 'commercialInvoices' && cmp(totals.fobAmount, '0') < 0) {
@@ -380,7 +408,8 @@ async function prepare(tx: Tx, def: DocDef, body: unknown, selfId?: string) {
   }
   await checkParentBalance(tx, def, p.header, totals.totalQuantityMt, selfId);
   const words = await currencyWords(tx, p.header.currencyId, documentValue(def, totals));
-  return { p, totals, words };
+  const warnings = p.containers.length ? containerWarnings(p.containers, totals.totalQuantityMt) : [];
+  return { p, totals, words, warnings };
 }
 
 // ------------------------------------------------------------------ CRUD
@@ -388,7 +417,7 @@ export async function createDocument(tx: Tx, ctx: RequestContext, key: string, b
   const { def, t } = resolveDoc(key);
   allow(ctx, def, 'create');
   const companyId = requireCompany(ctx);
-  const { p, totals, words } = await prepare(tx, def, body);
+  const { p, totals, words, warnings } = await prepare(tx, def, body);
   const typed = (p.header.documentNumber as string | null)?.trim();
   if (typed) {
     await assertNumberFree(tx, def, companyId, typed);
@@ -401,7 +430,7 @@ export async function createDocument(tx: Tx, ctx: RequestContext, key: string, b
     .returning()) as Row[];
   await writeChildren(tx, def, companyId, row.id as string, p);
   await audit(tx, ctx, { entity: def.key, recordId: row.id as string, action: 'create', after: row, meta: { lines: p.lines.length } });
-  return getDocument(tx, ctx, key, row.id as string, 'create');
+  return { ...(await getDocument(tx, ctx, key, row.id as string, 'create')), warnings };
 }
 
 export async function updateDocument(tx: Tx, ctx: RequestContext, key: string, id: string, body: unknown) {
@@ -413,7 +442,7 @@ export async function updateDocument(tx: Tx, ctx: RequestContext, key: string, i
   const version = (body as Row | null)?.version;
   if (typeof version !== 'number') throw badRequest('The record version is missing', 'Reload the page and make your change again.');
   if (version !== before.version) throw conflict(`This ${def.label.toLowerCase()} was changed by another user while you were editing`);
-  const { p, totals, words } = await prepare(tx, def, body, id);
+  const { p, totals, words, warnings } = await prepare(tx, def, body, id);
   const typed = (p.header.documentNumber as string | null)?.trim() || (before.documentNumber as string);
   if (typed !== before.documentNumber) {
     await assertNumberFree(tx, def, companyId, typed, id);
@@ -428,7 +457,7 @@ export async function updateDocument(tx: Tx, ctx: RequestContext, key: string, i
   if (!row) throw conflict(`This ${def.label.toLowerCase()} was changed by another user while you were editing`);
   await writeChildren(tx, def, companyId, id, p);
   await audit(tx, ctx, { entity: def.key, recordId: id, action: 'update', before, after: row, meta: { lines: p.lines.length } });
-  return getDocument(tx, ctx, key, id, 'edit');
+  return { ...(await getDocument(tx, ctx, key, id, 'edit')), warnings };
 }
 
 /**
@@ -584,6 +613,8 @@ export interface DocListQuery {
   pageSize?: number;
   /** Only documents generated against this parent id. */
   parent?: string;
+  /** Orders only: 'pi' = our proforma invoices, 'po' = buyer POs. */
+  source?: string;
 }
 
 export async function listDocuments(tx: Tx, ctx: RequestContext, key: string, q: DocListQuery, action: Action = 'view') {
@@ -593,6 +624,8 @@ export async function listDocuments(tx: Tx, ctx: RequestContext, key: string, q:
   const conds: SQL[] = [isNull(h.deletedAt)];
   if (q.status && def.statuses.includes(q.status)) conds.push(eq(h.status, q.status));
   if (q.parent && def.parent && isUuid(q.parent)) conds.push(eq(h[def.parent.field], q.parent));
+  if (def.key === 'proformaInvoices' && q.source === 'pi') conds.push(eq(h.orderSource, 'Our PI'));
+  if (def.key === 'proformaInvoices' && q.source === 'po') conds.push(ne(h.orderSource, 'Our PI'));
   const term = q.search?.trim();
   if (term) {
     const like = `%${term.replace(/[%_\\]/g, '\\$&')}%`;
@@ -756,18 +789,18 @@ export async function draftDocument(tx: Tx, ctx: RequestContext, key: string, fr
           .limit(1)) as Row[];
         if (o) header.oceanBillId = o.id;
       }
-      // self sealing: the invoice's containers (kg → MT) and the buyer's seal column heading
+      // self sealing: the invoice's containers and the buyer's seal column heading
       if (def.key === 'selfSealings') {
         const { containers: pc } = await loadChildren(tx, pdef, from);
-        const mt = (kg: unknown) => (kg === null || kg === undefined || kg === '' ? null : round(divideExact(String(kg), '1000'), 3));
         draftContainers = pc.map((c) => ({
           stuffingDate: null,
           containerNumber: c.containerNumber,
           sealNumber: c.sealNumber ?? null,
-          netWeightMt: mt(c.netWeightKg),
-          grossWeightMt: mt(c.grossWeightKg),
+          lineSealNumber: c.lineSealNumber ?? null,
+          netWeightMt: c.netWeightMt ?? null,
+          grossWeightMt: c.grossWeightMt ?? null,
           totalBags: c.totalBags ?? null,
-          buyerSealNumber: null,
+          buyerSealNumber: c.buyerSealNumber ?? null,
         }));
         const partyId = parent.consigneeId ?? parent.buyerId;
         let party = String(parent.consigneeIdText || parent.buyerIdText || '');
@@ -828,7 +861,22 @@ export async function draftDocument(tx: Tx, ctx: RequestContext, key: string, fr
     const names = new Set(def.lines.map((f) => f.name));
     const scaled = isPositive(piTotal) && cmp(lotQty, piTotal) !== 0;
     const share = (x: unknown, s: number) => (x === null || x === undefined || !isPositive(String(x)) ? x : round(divideExact(mul(String(x), lotQty, 9), piTotal), s));
-    for (const pl of plines) {
+    // a planned lot says exactly which order lines it ships (packing × port) and how much: invoice those
+    const lotLines = (await tx.select().from(shipmentLines).where(eq(shipmentLines.shipmentId, shipmentId)).orderBy(asc(shipmentLines.position))) as Row[];
+    const planned = lotLines.filter((ll) => ll.orderLineId && plines.some((pl) => pl.id === ll.orderLineId));
+    for (const ll of planned) {
+      const pl = plines.find((x) => x.id === ll.orderLineId)!;
+      const line: Row = { sourceLineId: null };
+      for (const f of def.lines) if (names.has(f.name) && pl[f.name] !== undefined) line[f.name] = pl[f.name];
+      for (const f of def.lines) if (line[f.name] === undefined && f.default !== undefined) line[f.name] = f.default;
+      const q = round(String(ll.quantityMt ?? '0'), 3);
+      line.quantityMt = q;
+      line.noOfBags = Number(ll.bags ?? 0);
+      // gross weight of the shipped part, in the PO line's proportion
+      line.grossWtMt = pl.grossWtMt && isPositive(String(pl.quantityMt ?? '0')) ? round(divideExact(mul(String(pl.grossWtMt), q, 9), round(String(pl.quantityMt), 3)), 3) : null;
+      lines.push(line);
+    }
+    for (const pl of planned.length ? [] : plines) {
       const line: Row = { sourceLineId: null };
       for (const f of def.lines) if (names.has(f.name) && pl[f.name] !== undefined) line[f.name] = pl[f.name];
       for (const f of def.lines) if (line[f.name] === undefined && f.default !== undefined) line[f.name] = f.default;

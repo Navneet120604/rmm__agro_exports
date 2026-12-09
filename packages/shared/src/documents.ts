@@ -8,6 +8,14 @@
 import type { FieldDef } from './entities.js';
 import { add, computeShippingCharges, INCOTERMS, mul, round, sub, type DecimalInput } from './money.js';
 
+/** "Container size" value for cargo shipped loose in the vessel's holds (no containers at all). */
+export const BREAK_BULK = 'Break bulk';
+
+/** True when a commercial invoice ships break bulk (its container size says so). */
+export function isBreakBulk(doc: object | null | undefined): boolean {
+  return /break\s*bulk/i.test(String((doc as { containerSize?: unknown } | null | undefined)?.containerSize ?? ''));
+}
+
 export type DocKey = 'proformaInvoices' | 'productionOrders' | 'commercialInvoices' | 'oceanBills' | 'certificates' | 'selfSealings';
 
 export interface TotalDef {
@@ -87,6 +95,22 @@ const buyerRefs: FieldDef[] = [
   { name: 'lcDate', label: 'LC date', type: 'date' },
 ];
 
+/** Letter of credit (MT700) on an order: what the invoice, the lots and the document checklist must follow. */
+const lcDetails: FieldDef[] = [
+  { name: 'lcIssuingBank', label: 'LC issuing bank', type: 'text', maxLength: 160, section: 'Letter of credit' },
+  { name: 'lcAmount', label: 'LC amount', type: 'decimal', precision: 15, scale: 2 },
+  { name: 'lcTolerancePct', label: 'LC tolerance ± %', type: 'decimal', precision: 5, scale: 2, help: 'Field 39A, e.g. 02/02 = ±2%' },
+  { name: 'lcExpiryDate', label: 'LC expiry date', type: 'date' },
+  { name: 'lcLatestShipmentDate', label: 'Latest shipment date', type: 'date' },
+  { name: 'lcPartialShipments', label: 'Partial shipments', type: 'text', maxLength: 32 },
+  { name: 'lcTranshipment', label: 'Transhipment', type: 'text', maxLength: 32 },
+  { name: 'lcPortOfLoading', label: 'LC port of loading', type: 'text', maxLength: 160 },
+  { name: 'lcPortOfDischarge', label: 'LC port of discharge', type: 'text', maxLength: 255 },
+  { name: 'lcGoodsDescription', label: 'LC description of goods (45A)', type: 'textarea', span: 3 },
+  { name: 'lcDocumentsRequired', label: 'LC documents required (46A)', type: 'textarea', span: 3 },
+  { name: 'lcConditions', label: 'LC additional conditions (47A)', type: 'textarea', span: 3 },
+];
+
 const commercial: FieldDef[] = [
   { name: 'incoterm', label: 'Incoterm', type: 'select', options: INCOTERMS, required: true, default: 'FOB', list: true, section: 'Commercial terms' },
   { name: 'currencyId', label: 'Currency', type: 'ref', ref: 'currencies', required: true, list: true, noFreeText: true },
@@ -108,6 +132,7 @@ export const SELF_SEALING_CONTAINER_FIELDS: FieldDef[] = [
   { name: 'stuffingDate', label: 'Date of stuffing', type: 'date' },
   { name: 'containerNumber', label: 'Container no.', type: 'text', upper: true, required: true, maxLength: 32 },
   { name: 'sealNumber', label: 'KLIK SEAL', type: 'text', upper: true, maxLength: 32 },
+  { name: 'lineSealNumber', label: 'LINE SEAL', type: 'text', upper: true, maxLength: 32 },
   { name: 'netWeightMt', label: 'Net wt (MT)', type: 'decimal', precision: 12, scale: 3 },
   { name: 'grossWeightMt', label: 'Gross wt (MT)', type: 'decimal', precision: 12, scale: 3 },
   { name: 'totalBags', label: 'Total bags', type: 'integer' },
@@ -226,8 +251,8 @@ const productionFlags: FieldDef[] = [
 export const DOC_LIST: DocDef[] = [
   {
     key: 'proformaInvoices',
-    label: 'Order / PI',
-    plural: 'Orders & PIs',
+    label: 'Proforma invoice',
+    plural: 'Proforma invoices',
     short: 'PI',
     table: 'proforma_invoices',
     linesTable: 'proforma_invoice_lines',
@@ -253,6 +278,11 @@ export const DOC_LIST: DocDef[] = [
       },
       ...parties(true),
       ...buyerRefs,
+      { name: 'deliveryDate', label: 'Delivery date (buyer PO)', type: 'date', help: 'The delivery date written on the buyer PO' },
+      { name: 'ourPiRef', label: 'Our PI quoted in the PO', type: 'text', maxLength: 128, help: 'e.g. "PI-PF/MF/1811-1 Date: 18.11.2026"' },
+      { name: 'packagingSuppliersNote', label: 'Packaging suppliers named by the buyer', type: 'text', maxLength: 255, help: 'e.g. "Jute bags: GK Impex; seal: JIO Seals"' },
+      { name: 'planPct', label: 'Ship up to (% of the PO)', type: 'decimal', precision: 6, scale: 2, default: 102, help: 'The plan fills up to this % of the PO with whole containers (102 = up to 2% extra); each packing stays within the LC tolerance' },
+      ...lcDetails,
       ...commercial,
       { name: 'deliveryTimeline', label: 'Delivery / shipment period', type: 'text', maxLength: 255 },
       ...shippingRoute,
@@ -308,8 +338,8 @@ export const DOC_LIST: DocDef[] = [
       { name: 'freightAmount', label: 'Freight', type: 'decimal', precision: 15, scale: 2, default: 0 },
       { name: 'insuranceAmount', label: 'Insurance', type: 'decimal', precision: 15, scale: 2, default: 0 },
       ...shippingRoute,
-      preCarriageBy,
       placeOfPreReceipt,
+      preCarriageBy,
       { name: 'placeOfReceipt', label: 'Place of receipt', type: 'text', maxLength: 128 },
       { name: 'vesselFlightNo', label: 'Vessel / flight no.', type: 'text', maxLength: 128 },
       { name: 'termsOf', label: 'Terms of delivery', type: 'text', maxLength: 128 },
@@ -375,11 +405,18 @@ export const DOC_LIST: DocDef[] = [
       { name: 'lutNumber', label: 'LUT / bond no.', type: 'text', upper: true, maxLength: 64, help: 'Blank = the LUT in the company master' },
       { name: 'lutDate', label: 'LUT date', type: 'date', help: 'Blank = the LUT date in the company master' },
       ...shippingRoute.map((f) => (f.name === 'finalDestination' ? { ...f, hidden: true } : f)),
-      preCarriageBy,
       placeOfPreReceipt,
-      { name: 'containerTypeId', label: 'Container type (said to contain)', type: 'ref', ref: 'containerTypes', allowCreate: true, help: 'Printed as "<no. of containers> X <type> SAID TO CONTAIN"' },
+      preCarriageBy,
       { name: 'noOfContainers', label: 'No. of containers', type: 'integer', help: "Auto-filled from each packing's container load and net weight — change it if the count should differ" },
-      { name: 'saidToContain', label: 'Said to contain (override)', type: 'text', maxLength: 128, span: 2, help: 'Leave blank to build it from the container type and the number of containers' },
+      {
+        name: 'containerSize',
+        label: 'Container size',
+        type: 'select',
+        options: ['20 FT', '40 FT', BREAK_BULK],
+        default: '20 FT',
+        help: `Printed as "<no. of containers> X 20' FCL SAID TO CONTAIN". Break bulk: no containers — "BREAK BULK" is printed instead`,
+        hides: { when: BREAK_BULK, fields: ['noOfContainers', 'fcl'] },
+      },
       {
         name: 'includeVessel',
         label: 'Include vessel & shipping bill',
@@ -401,6 +438,13 @@ export const DOC_LIST: DocDef[] = [
       { name: 'brand', label: 'Brand', type: 'text', maxLength: 128, section: 'Goods', hidden: true },
       { name: 'marksNumbers', label: 'Marks & numbers', type: 'textarea', hidden: true },
       { name: 'goodsDescription', label: 'Goods description (printed above the lines)', type: 'textarea', span: 2, hidden: true },
+      {
+        name: 'packingListNote',
+        label: 'Packing list note',
+        type: 'textarea',
+        span: 2,
+        help: 'Printed on the packing list under the goods, e.g. "2% of inner and outer packages / bags shipped free of charge"',
+      },
       {
         name: 'includeShippingCharges',
         label: 'Include shipping charges',
@@ -589,13 +633,9 @@ export const childDocs = (key: DocKey) => DOC_LIST.filter((d) => d.parent?.doc =
 /** Container columns of a document (its own list, else the invoice's packing-list columns). */
 export const containerFieldsOf = (def: DocDef): FieldDef[] => def.containerFields ?? CONTAINER_FIELDS;
 
+/** The invoice's packing-list columns: the self sealing columns without the stuffing date. */
 export const CONTAINER_FIELDS: FieldDef[] = [
-  { name: 'containerNumber', label: 'Container no.', type: 'text', upper: true, required: true, maxLength: 32 },
-  { name: 'sealNumber', label: 'Seal no.', type: 'text', upper: true, required: true, maxLength: 32 },
-  { name: 'containerSize', label: 'Size', type: 'select', options: ['20FT', '40FT', '40HC'], required: true, default: '20FT' },
-  { name: 'totalBags', label: 'Bags', type: 'integer', required: true },
-  { name: 'netWeightKg', label: 'Net weight (kg)', type: 'decimal', precision: 12, scale: 3, required: true },
-  { name: 'grossWeightKg', label: 'Gross weight (kg)', type: 'decimal', precision: 12, scale: 3, required: true },
+  ...SELF_SEALING_CONTAINER_FIELDS.filter((f) => f.name !== 'stuffingDate'),
 ];
 
 export const statusLabel = (s: string) => s.charAt(0) + s.slice(1).toLowerCase().replace(/_/g, ' ');

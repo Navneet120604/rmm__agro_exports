@@ -3,6 +3,7 @@ import {
   childDocs,
   computeTotals,
   containerCount,
+  isBreakBulk,
   cellsFromText,
   containerFieldsOf,
   parseContainerText,
@@ -71,7 +72,7 @@ interface LetterChild {
   module: string;
   rows: { id: string; documentNumber: string; documentDate: string; status: string }[];
 }
-type Loaded = Values & { id?: string; version?: number; lines: Values[]; terms: Values[]; containers: Values[]; children?: Child[]; letterChildren?: LetterChild[]; updatedAt?: string; amountInWords?: string; intake?: { id: string; fileId: string; fileName: string } };
+type Loaded = Values & { id?: string; version?: number; lines: Values[]; terms: Values[]; containers: Values[]; children?: Child[]; letterChildren?: LetterChild[]; updatedAt?: string; amountInWords?: string; intake?: { id: string; fileId: string; fileName: string }; warnings?: string[] };
 
 let seq = 0;
 const key = () => `k${++seq}`;
@@ -309,11 +310,12 @@ function DocumentForm({ def, id, from, shipment, intake }: { def: DocDef; id: st
 
   // Keep the container count auto-filled from the products until the user types their own.
   useEffect(() => {
-    if (readOnly || def.key !== 'commercialInvoices' || containersTouched.current) return;
+    if (readOnly || def.key !== 'commercialInvoices' || containersTouched.current || isBreakBulk(header)) return;
     const n = containerCount(lines);
     if (n && String(header.noOfContainers ?? '') !== String(n)) setField('noOfContainers', n);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [lines, readOnly]);
+  }, [lines, readOnly, header.containerSize]);
+  const breakBulk = def.key === 'commercialInvoices' && isBreakBulk(header);
 
   // ---------------------------------------------------------------- save
   const payload = () => {
@@ -341,7 +343,9 @@ function DocumentForm({ def, id, from, shipment, intake }: { def: DocDef; id: st
       qc.invalidateQueries({ queryKey: ['documents'] });
       qc.invalidateQueries({ queryKey: ['lookup', 'document'] });
       toast.success(`${def.label} ${saved.documentNumber} saved`);
+      for (const w of saved.warnings ?? []) toast.warning(w, { duration: 12000 });
       setDirty(false);
+      blocker.release(); // the guard must not stop the navigation below: it is saved
       cache.clear();
       if (isNew && intake) {
         try {
@@ -350,7 +354,7 @@ function DocumentForm({ def, id, from, shipment, intake }: { def: DocDef; id: st
         } catch (e) {
           showError(e);
         }
-        if (!opts?.stay) navigate(`/orders/${saved.id}`, { replace: true });
+        if (!opts?.stay) navigate(`/planning/orders/${saved.id}`, { replace: true });
       } else if (isNew) {
         // created from a shipment lot: link it back so it shows on the lot + pipeline, then return there
         if (shipment && def.key === 'commercialInvoices') {
@@ -404,12 +408,24 @@ function DocumentForm({ def, id, from, shipment, intake }: { def: DocDef; id: st
     qc.invalidateQueries({ queryKey: ['documents'] });
     toast.success(`${def.label} ${record?.documentNumber} deleted`);
     setDirty(false); // don't let the unsaved-changes guard fire on the way out
+    blocker.release();
     back();
   };
 
   const openPdf = (kind: 'pdf' | 'packing-list.pdf') => {
     if (dirty) return showError(new Error('Save your changes first, then print.'));
     window.open(`/api/documents/${def.key}/${id}/${kind}`, '_blank', 'noopener');
+  };
+
+  /** .xlsx download: the invoice + packing list (`excel`) or the packing list alone (same details as the PDFs). */
+  const downloadExcel = (kind: 'excel' | 'packing-list.xlsx') => {
+    if (dirty) return showError(new Error('Save your changes first, then export.'));
+    const a = document.createElement('a');
+    a.href = `/api/documents/${def.key}/${id}/${kind}`;
+    a.download = '';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
   };
 
   useHotkeys(
@@ -463,7 +479,7 @@ function DocumentForm({ def, id, from, shipment, intake }: { def: DocDef; id: st
               </Link>
             )}
             {!isNew && def.key === 'proformaInvoices' && (
-              <Button onClick={() => navigate(`/orders/${id}`)}>Order file</Button>
+              <Button onClick={() => navigate(`/planning/orders/${id}`)}>Order &amp; lots</Button>
             )}
             {!isNew && def.key === 'proformaInvoices' && can('sales.shipments', 'view') && (
               <Button icon={<Ship className="size-3.5" />} onClick={() => navigate(`/plan/${id}`)}>
@@ -479,6 +495,16 @@ function DocumentForm({ def, id, from, shipment, intake }: { def: DocDef; id: st
                   <Button icon={<Package className="size-3.5" />} onClick={() => openPdf('packing-list.pdf')}>
                     Packing list
                   </Button>
+                )}
+                {def.key === 'commercialInvoices' && (
+                  <>
+                    <Button icon={<FileSpreadsheet className="size-3.5" />} onClick={() => downloadExcel('excel')} title="Download the invoice and its packing list as an Excel file (two sheets)">
+                      Invoice Excel
+                    </Button>
+                    <Button icon={<FileSpreadsheet className="size-3.5" />} onClick={() => downloadExcel('packing-list.xlsx')} title="Download the packing list alone as an Excel file">
+                      Packing list Excel
+                    </Button>
+                  </>
                 )}
               </>
             )}
@@ -556,7 +582,7 @@ function DocumentForm({ def, id, from, shipment, intake }: { def: DocDef; id: st
 
           {!!def.lines.length && (
             <Section
-              title={`Products (${groupIds(lines).length})${def.key === 'commercialInvoices' && containerCount(lines) ? ` · ~${containerCount(lines)} container${containerCount(lines) === 1 ? '' : 's'}` : ''}`}
+              title={`Products (${groupIds(lines).length})${breakBulk ? ' · break bulk' : def.key === 'commercialInvoices' && containerCount(lines) ?` · ~${containerCount(lines)} container${containerCount(lines) === 1 ? '' : 's'}` : ''}`}
               action={
                 !readOnly && (
                   <Button icon={<Plus className="size-3.5" />} onClick={() => setEditing({ group: null })} shortcut="alt+a">
@@ -589,7 +615,15 @@ function DocumentForm({ def, id, from, shipment, intake }: { def: DocDef; id: st
             <ValueSummary header={header} totals={totals} currency={currency} readOnly={readOnly} errors={errors} onChange={(n, v) => onHeaderChange(n, v)} />
           )}
 
-          {def.containers && (
+          {def.containers && breakBulk && (
+            <Section title="Containers">
+              <p className="text-[13px] text-slate-600">
+                <b>Break bulk</b> — the goods go loose in the vessel&apos;s holds, so there are no containers. The invoice and the packing list print <b>BREAK BULK</b> in place of
+                the container count and numbers.
+              </p>
+            </Section>
+          )}
+          {def.containers && !breakBulk && (
             <Section title={`Containers (${containers.length})${def.key === 'commercialInvoices' ? ' · for the packing list' : ''}`}>
               <ContainersEditor def={def} rows={containers} readOnly={readOnly} totalNetMt={totals?.totalQuantityMt} update={(fn) => (setContainers(fn), touch())} />
             </Section>
@@ -1064,9 +1098,15 @@ function GroupEditor({ def, rows, isNew, onClose, onSave }: { def: DocDef; rows:
                         const rice = Number(pk.netWeightKg ?? 0);
                         const bag = Number(pk.tareWeightKg ?? 0);
                         const kg = (n: number) => n.toLocaleString('en-IN', { maximumFractionDigits: 3 });
+                        const n = Number(pk.bagsPerMaster ?? 0);
+                        const small = Number(pk.bagKg ?? 0);
+                        const inMaster = small > 0 && n > 1;
                         return (
                           <p className="mt-0.5 text-[11px] text-slate-400">
-                            1 bag = {kg(rice)} kg rice + {kg(bag)} kg bag = <b className="text-slate-500">{kg(rice + bag)} kg gross</b>
+                            {inMaster
+                              ? `1 master bag = ${n} × ${kg(small)} kg = ${kg(rice)} kg rice + ${n} × ${kg(Number(pk.bagTareG ?? 0))} g bags + ${kg(Number(pk.masterBagTareG ?? 0))} g master = `
+                              : `1 bag = ${kg(rice)} kg rice + ${kg(bag)} kg bag = `}
+                            <b className="text-slate-500">{kg(rice + bag)} kg gross</b>
                             {pk.containerCapacityMt ? ` · ${kg(Number(pk.containerCapacityMt))} MT per container` : ''} · bags, gross &amp; containers auto
                           </p>
                         );
@@ -1251,9 +1291,11 @@ function ContainersEditor({
   const [importing, setImporting] = useState(false);
   const set = (i: number, name: string, v: string) => update((rs) => rs.map((r, j) => (j === i ? { ...r, [name]: v } : r)));
   const sum = (name: string, scale: number) => safe(() => add(rows.map((r) => (isDecimal(String(r[name] ?? '')) ? String(r[name]) : '0')), scale));
-  const hasKg = fields.some((f) => f.name === 'netWeightKg');
-  const netKg = hasKg ? sum('netWeightKg', 3) : '—';
-  const mismatch = hasKg && totalNetMt && rows.length && netKg !== '—' && round(mul(totalNetMt, '1000', 3), 3) !== netKg;
+  // a warning only: the document still saves when the container weights differ from the invoice
+  const hasNet = fields.some((f) => f.name === 'netWeightMt') && rows.some((r) => isDecimal(String(r.netWeightMt ?? '')));
+  const netMt = hasNet ? sum('netWeightMt', 3) : '—';
+  const invoiceMt = totalNetMt && isDecimal(String(totalNetMt)) ? safe(() => round(String(totalNetMt), 3)) : '—';
+  const mismatch = hasNet && invoiceMt !== '—' && netMt !== '—' && netMt !== invoiceMt;
   const blank = (): Container => ({ _key: key(), ...Object.fromEntries(fields.filter((f) => f.default !== undefined).map((f) => [f.name, f.default])) });
   const firstSum = fields.findIndex((f) => f.type === 'decimal' || f.type === 'integer');
   const withKeys = (list: Values[]) => list.map((r) => ({ ...r, _key: key() }) as Container);
@@ -1342,6 +1384,37 @@ function ContainersEditor({
 
   return (
     <div className="space-y-2">
+      {!readOnly && (
+        <>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button variant="primary" icon={<FileSpreadsheet className="size-3.5" />} disabled={importing} onClick={() => fileRef.current?.click()}>
+              {importing ? 'Reading…' : 'Upload Excel / PDF'}
+            </Button>
+            <Button icon={<Plus className="size-3.5" />} onClick={() => update((rs) => [...rs, blank()])}>
+              Add container
+            </Button>
+            <input
+              ref={fileRef}
+              type="file"
+              accept=".xlsx,.xls,.xlsm,.csv,.pdf,.png,.jpg,.jpeg,.webp"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) void importFile(file);
+              }}
+            />
+            <span className="text-[11.5px] text-slate-400">Excel, CSV, PDF or a photo of the list · pasting several lines into any box fills the rows below it</span>
+          </div>
+          <textarea
+            className="field-input h-[52px] w-full resize-none border-dashed bg-slate-50/60 text-[12.5px] placeholder:text-slate-400"
+            placeholder={`Paste container rows here (copied from Excel, a PDF or a message) — every line becomes a container: ${fields.map((f) => f.label).join(', ')}`}
+            value=""
+            onChange={() => undefined}
+            onPaste={pasteBox}
+            aria-label="Paste container rows"
+          />
+        </>
+      )}
       {rows.length > 0 && (
         <div className="overflow-x-auto">
           <table className="w-full min-w-[640px] text-[13px]">
@@ -1402,37 +1475,10 @@ function ContainersEditor({
           </table>
         </div>
       )}
-      {mismatch && <div className="text-[12px] text-amber-700">Container net weight ({netKg} kg) differs from the invoice net weight ({round(mul(totalNetMt!, '1000', 3), 3)} kg).</div>}
-      {!readOnly && (
-        <>
-          <textarea
-            className="field-input h-[52px] w-full resize-none border-dashed bg-slate-50/60 text-[12.5px] placeholder:text-slate-400"
-            placeholder={`Paste container rows here (copied from Excel, a PDF or a message) — every line becomes a container: ${fields.map((f) => f.label).join(', ')}`}
-            value=""
-            onChange={() => undefined}
-            onPaste={pasteBox}
-            aria-label="Paste container rows"
-          />
-          <div className="flex flex-wrap items-center gap-2">
-            <Button icon={<Plus className="size-3.5" />} onClick={() => update((rs) => [...rs, blank()])}>
-              Add container
-            </Button>
-            <Button icon={<FileSpreadsheet className="size-3.5" />} disabled={importing} onClick={() => fileRef.current?.click()}>
-              {importing ? 'Reading…' : 'Upload Excel / PDF'}
-            </Button>
-            <input
-              ref={fileRef}
-              type="file"
-              accept=".xlsx,.xls,.xlsm,.csv,.pdf,.png,.jpg,.jpeg,.webp"
-              className="hidden"
-              onChange={(e) => {
-                const file = e.target.files?.[0];
-                if (file) void importFile(file);
-              }}
-            />
-            <span className="text-[11.5px] text-slate-400">Excel, CSV, PDF or a photo of the list · pasting several lines into any box fills the rows below it</span>
-          </div>
-        </>
+      {mismatch && (
+        <div className="text-[12px] text-amber-700">
+          Warning: containers net weight is {netMt} MT but the invoice net weight is {invoiceMt} MT. You can still save; check the container weights.
+        </div>
       )}
     </div>
   );

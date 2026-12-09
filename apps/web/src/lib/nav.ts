@@ -6,6 +6,8 @@ import {
   Building2,
   Factory,
   FileBarChart2,
+  FileDown,
+  FileInput,
   FileCheck2,
   FileSignature,
   FileText,
@@ -54,7 +56,7 @@ const entities = ENTITY_LIST as readonly EntityDef[];
 
 /** The freight quotation section and the masters that live in it (not under Masters). */
 export const FREIGHT = 'Freight quotations';
-export const FLOW = 'Export flow';
+export const FLOW = 'Planning';
 export const PURCHASE = 'Purchases';
 const FREIGHT_MASTERS = ['freightContacts', 'mailTemplates'];
 
@@ -72,6 +74,13 @@ export const NAV: NavItem[] = [
   { id: 'mis-products', label: 'Product analytics', path: '/mis/products', group: 'MIS', perm: ['mis.dashboard', 'view'], keywords: 'variety grade processing crop year product volume', icon: Boxes },
   { id: 'mis-docs', label: 'Documentation', path: '/mis/documentation', group: 'MIS', perm: ['mis.dashboard', 'view'], keywords: 'compliance certificate checklist documents obl', icon: FileCheck2 },
   { id: 'mis-reports', label: 'Custom reports', path: '/mis/reports', group: 'MIS', perm: ['mis.dashboard', 'view'], keywords: 'report export csv dataset builder', icon: FileBarChart2 },
+  // Report exports: its own section — filtered datasets across every company, downloaded as Excel / PDF.
+  { id: 'report-exports', label: 'Report exports', path: '/reports', group: 'Reports', perm: ['reports.export', 'view'], keywords: 'export excel pdf report invoices all companies company download spreadsheet print professional', icon: FileDown },
+  // Planning (sections follow the order of this list: MIS, Planning, Sales, ...): orders, documents in, shipments tracked
+  { id: 'buyer-pos', label: 'Buyer POs', path: '/buyer-pos', group: FLOW, perm: ['sales.proformaInvoices', 'view'], keywords: 'buyer po purchase order mayar upload lc letter of credit planning lots', icon: FileInput },
+  { id: 'orders', label: 'Orders', path: '/planning/orders', group: FLOW, perm: ['sales.proformaInvoices', 'view'], keywords: 'order file po pi purchase contract buyer quantity lots lot pipeline checkpoints booking bl vessel planning', icon: FolderOpen },
+  { id: 'invoice-docs', label: 'Invoice documents', path: '/planning/documents', group: FLOW, perm: ['sales.shipments', 'view'], keywords: 'documents invoice lot folder upload scan ocr read bl lading shipping bill phyto fumigation coo certificate checklist inbox to sort planning', icon: Inbox },
+  { id: 'tracker', label: 'Shipment tracker', path: '/tracker', group: FLOW, perm: ['sales.shipments', 'view'], keywords: 'track sheet bl status eta vessel booking lc payment documents checklist lots planning', icon: Radar },
   ...DOC_LIST.map((d) => ({
     id: `d-${d.key}`,
     label: d.plural,
@@ -83,10 +92,6 @@ export const NAV: NavItem[] = [
   })),
   { id: 'shipments', label: 'Shipments', path: '/shipments', group: 'Sales', perm: ['sales.shipments', 'view'], keywords: 'lots order planning shipment charges gulf eu staging stage board checkpoints overdue', icon: Ship },
   { id: 'pi-reports', label: 'PI reports', path: '/reports/proforma', group: 'Sales', perm: ['sales.proformaInvoices', 'view'], keywords: 'proforma analysis field usage terms', icon: BarChart3 },
-  // Export flow: documents in, lots tracked, packaging bought
-  { id: 'orders', label: 'Orders (PO / PI files)', path: '/orders', group: FLOW, perm: ['sales.proformaInvoices', 'view'], keywords: 'order file po pi purchase contract buyer lots documents folder status everything about one order', icon: FolderOpen },
-  { id: 'inbox', label: 'Document inbox', path: '/inbox', group: FLOW, perm: ['sales.intake', 'view'], keywords: 'upload scan ocr read po contract bl lading shipping bill phyto fumigation coo certificate invoice pdf excel extract', icon: Inbox },
-  { id: 'tracker', label: 'Shipment tracker', path: '/tracker', group: FLOW, perm: ['sales.shipments', 'view'], keywords: 'track sheet bl status eta vessel booking lc payment documents checklist lots', icon: Radar },
   // Buying side, apart from sales: what we order from suppliers and the bills they send
   { id: 'purchase-orders', label: 'Purchase orders', path: '/purchase-orders', group: PURCHASE, perm: ['sales.vendorPos', 'view'], keywords: 'purchase order supplier vendor miller packaging bags jute tags strips seals paddy rice buy', icon: ShoppingCart },
   { id: 'purchase-invoices', label: 'Purchase invoices', path: '/purchase-invoices', group: PURCHASE, perm: ['sales.purchaseInvoices', 'view'], keywords: 'purchase invoice supplier bill vendor payable gst mandi paddy packaging pay due', icon: ReceiptText },
@@ -123,6 +128,7 @@ export const NAV: NavItem[] = [
 export const GROUP_ICONS: Record<string, LucideIcon> = {
   General: House,
   MIS: LayoutDashboard,
+  Reports: FileDown,
   Sales: Receipt,
   [FLOW]: Workflow,
   [PURCHASE]: ShoppingCart,
