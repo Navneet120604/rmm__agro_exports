@@ -107,6 +107,7 @@ function MasterForm({ def, id }: { def: EntityDef; id: string }) {
       if (def.key === 'companies') qc.invalidateQueries({ queryKey: ['session'] });
       toast.success(`${def.label} ${String(saved[def.displayField] ?? '')} saved`);
       setDirty(false);
+      blocker.release(); // the guard must not stop the navigation below: it is saved
       cache.clear();
       if (then === 'new') {
         setLoaded(false); // effect re-applies defaults and focuses the first field
@@ -217,7 +218,10 @@ function MasterForm({ def, id }: { def: EntityDef; id: string }) {
             readOnly={readOnly}
             suggestFrom={{ key: def.key }}
             onChange={(name, v, l) => {
-              setValues((s) => ({ ...s, [name]: v }));
+              setValues((s) => {
+                const next = { ...s, [name]: v };
+                return def.derive ? { ...next, ...def.derive(next, name) } : next; // e.g. packing weights from the bag fields
+              });
               if (l !== undefined) setLabels((s) => ({ ...s, [name]: l }));
               setErrors((s) => {
                 if (!s[name]) return s;
@@ -268,6 +272,7 @@ function MasterForm({ def, id }: { def: EntityDef; id: string }) {
           qc.invalidateQueries({ queryKey: ['masters', def.key] });
           qc.invalidateQueries({ queryKey: ['lookup', def.key] });
           setDirty(false); // don't let the unsaved-changes guard fire on the way out
+          blocker.release();
           back();
         }}
       />
